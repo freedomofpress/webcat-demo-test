@@ -1,0 +1,59 @@
+name: Release
+
+# `webcat release` signs a manifest for the files in this repository with Sigstore, using this workflow's OIDC
+# identity, writes .well-known/webcat and the archive, which is published on a GitHub release under the version in
+# webcat.config.json. Cloudflare Pages deploys the commit; _headers carries the CSP the manifest expects.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write     # push the well-known files, publish the archive under the version
+  id-token: write     # the Sigstore identity the enrollment names
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The version in webcat.config.json, unless it is released already
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r .version webcat.config.json)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "$VERSION is released already"
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - uses: actions/setup-node@v4
+        if: steps.version.outputs.done != 'true'
+        with:
+          node-version: 22
+
+      - name: Install webcat-cli
+        if: steps.version.outputs.done != 'true'
+        run: npm install -g @freedomofpress/webcat-cli@1
+
+      # _headers is read by Cloudflare, never served.
+      - name: Release
+        if: steps.version.outputs.done != 'true'
+        run: webcat release --type sigstore --exclude _headers
+
+      - name: Commit, push, publish the archive under the version
+        if: steps.version.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Release $VERSION"
+          git push
+          gh release create "$VERSION" "site-$VERSION.tar.gz" --generate-notes --target "$(git rev-parse HEAD)"
+        env:
+          GH_TOKEN: ${{ github.token }}
