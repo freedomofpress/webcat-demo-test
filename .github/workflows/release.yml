@@ -1,0 +1,72 @@
+# A tag release: the manifest signed by this workflow's Sigstore identity, the well-known directory pushed to main
+# for Cloudflare Pages, the archive on the GitHub release, the enrollment submitted when it changed. No git on
+# the WEBCAT side: the history travels in the archive of each release.
+name: WEBCAT release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write     # push the well-known directory, publish the archive under the tag
+  id-token: write     # the Sigstore identity the enrollment names
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npm install -g @freedomofpress/webcat-cli@1.0
+
+      - name: Set the release version
+        run: jq --arg v "$GITHUB_REF_NAME" '.version = $v' webcat.config.json > /tmp/cfg && mv /tmp/cfg webcat.config.json
+
+      # The enrollment is this workflow's identity over the current Sigstore root, generated here rather than kept
+      # by hand. Its hash only moves when the root or the identity does; then the chain is told below.
+      - name: Enrollment
+        id: enrollment
+        run: |
+          mkdir -p .well-known/webcat
+          webcat enrollment create --type sigstore --community-trusted-root --max-age 15552000 \
+            --issuer https://token.actions.githubusercontent.com \
+            --identity "^https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/" \
+            --claim 1.3.6.1.4.1.57264.1.11=github-hosted \
+            --claim "1.3.6.1.4.1.57264.1.12=https://github.com/$GITHUB_REPOSITORY" \
+            --claim '1.3.6.1.4.1.57264.1.14=^refs/tags/' \
+            --output .well-known/webcat/enrollment.json
+          SERVED="$(curl -fsS https://test.demo.webcat.tech/.well-known/webcat/enrollment.json -o /tmp/served.json && webcat enrollment hash -i /tmp/served.json || echo none)"
+          echo "changed=$([ "$SERVED" != "$(webcat enrollment hash -i .well-known/webcat/enrollment.json)" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      # _headers is read by Cloudflare, never served; serve.py and testing-list serve local tests.
+      # Inherits the history from the archive of the release the site serves (the first time, from the bundle it
+      # serves), signs the manifest in Rekor v2 with a TSA timestamp, writes the well-known directory and the archive.
+      - name: Release
+        run: webcat release --type sigstore --exclude _headers --exclude serve.py --exclude testing-list
+
+      # Cloudflare Pages deploys main, so the tag must be its tip.
+      - name: Push the well-known directory, publish the archive under the tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .well-known
+          git diff --cached --quiet || git commit -m "WEBCAT release $GITHUB_REF_NAME"
+          git push origin HEAD:main
+          gh release create "$GITHUB_REF_NAME" "site-$GITHUB_REF_NAME.tar.gz" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # Asks the oracles to observe the new enrollment once Cloudflare serves it; old clients keep bundle-prev.json
+      # until the chain has promoted it.
+      - name: Enroll
+        if: steps.enrollment.outputs.changed == 'true'
+        run: |
+          for attempt in $(seq 10); do
+            webcat enrollment submit test.demo.webcat.tech -e .well-known/webcat/enrollment.json && exit 0
+            sleep 30
+          done
+          exit 1
